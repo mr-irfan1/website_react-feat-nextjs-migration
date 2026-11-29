@@ -33,3 +33,5 @@ coverage
 *.sw?
 next-env.d.ts
 *.tsbuildinfo
+.vinext/
+.cloudflare/
