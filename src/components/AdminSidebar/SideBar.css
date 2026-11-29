@@ -1,0 +1,39 @@
+/* RaSoR Admin Sidebar Styles */
+.admin-sidebar {
+    background: linear-gradient(180deg, #3C1A22 0%, #2E1217 35%, #1F0B0F 70%, #120608 100%);
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.45);
+    border-right: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+/* Custom scrollbar for sidebar if content overflows */
+.admin-sidebar::-webkit-scrollbar {
+    width: 4px;
+}
+
+.admin-sidebar::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 4px;
+}
+
+.admin-sidebar-card {
+    background: #E3E4E8;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+
+.admin-sidebar-card.is-collapsed {
+    background: transparent;
+    box-shadow: none;
+}
+
+.admin-nav-active {
+    background: #6E1F27;
+    box-shadow: 0 2px 10px rgba(110, 31, 39, 0.35);
+}
+
+.admin-nav-item {
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.admin-nav-item:hover:not(.admin-nav-active) {
+    background-color: rgba(255, 255, 255, 0.05);
+}

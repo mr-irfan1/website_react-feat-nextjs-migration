@@ -1,0 +1,25 @@
+.card:hover .card-body{
+    right:0;
+}
+.card:hover .img{
+    transform: scale(1.25);
+    transition-duration: 400ms;
+}
+
+/* .card {
+  position: relative;
+}
+
+.poster {
+  transition: transform 0.4s ease-in-out;
+}
+
+.group:hover .poster {
+  transform: scale(1.25); /* Optional animation for hover 
+} */
+/* Hide "Watch on" between 768px and 1050px width */
+@media (min-width: 768px) and (max-width: 1050px) {
+  .card-body button span:first-child {
+    display: none !important;
+  }
+}
