@@ -2,7 +2,7 @@ import { bindings, defineConfig, defineWorker } from "cf/config";
 
 export default defineConfig({
   worker: defineWorker({
-    name: "rasor-iitm-website",
+    name: "website-react-feat-nextjs-migration",
     entrypoint: "vinext/server/fetch-handler",
     compatibilityDate: "2026-11-29",
     assets: {
