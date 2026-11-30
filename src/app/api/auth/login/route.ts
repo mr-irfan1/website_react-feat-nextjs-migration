@@ -172,7 +172,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectDB();
+    try {
+      await connectDB();
+    } catch (dbErr) {
+      console.error("Database connection error in POST /api/auth/login:", dbErr);
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            "Database connection failed. Ensure MongoDB Atlas Network Access allows 0.0.0.0/0.",
+        },
+        { status: 503 }
+      );
+    }
     const normalizedEmail = String(email).trim().toLowerCase();
     const dbUser = await UserModel.findOne({ email: normalizedEmail });
 
@@ -213,8 +225,9 @@ export async function POST(req: NextRequest) {
     return attachSessionCookie(response, token);
   } catch (error) {
     console.error("Error in POST /api/auth/login:", error);
+    const errMsg = error instanceof Error ? error.message : "Failed to log in.";
     return NextResponse.json(
-      { success: false, message: "Failed to log in." },
+      { success: false, message: errMsg || "Failed to log in." },
       { status: 500 }
     );
   }
