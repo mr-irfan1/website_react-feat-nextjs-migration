@@ -1,4 +1,4 @@
-import jwt from "jsonwebtoken";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
@@ -6,6 +6,25 @@ import type { UserRole } from "@/models";
 
 export const COOKIE_NAME = "rasor_session_token";
 export const SESSION_COOKIE_NAME = COOKIE_NAME;
+
+export async function ensureCloudflareEnv(): Promise<void> {
+  if (process.env.JWT_SECRET && process.env.MONGODB_URI) return;
+  try {
+    const cfModuleName = "cloudflare:workers";
+    const cf = (await import(/* @vite-ignore */ cfModuleName)) as {
+      env?: Record<string, unknown>;
+    };
+    if (cf?.env) {
+      for (const [k, v] of Object.entries(cf.env)) {
+        if (typeof v === "string" && !process.env[k]) {
+          process.env[k] = v;
+        }
+      }
+    }
+  } catch {
+    // Not running inside Cloudflare Workers
+  }
+}
 
 function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
@@ -15,6 +34,43 @@ function getJwtSecret(): string {
     );
   }
   return secret || "rasor-default-dev-secret-change-in-prod";
+}
+
+function toBase64Url(input: Buffer | string): string {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+  return buf.toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function fromBase64Url(segment: string): Buffer {
+  const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  return Buffer.from(padded, "base64");
+}
+
+function signHs256Jwt(payload: Record<string, unknown>, secret: string, expiresInSeconds: number): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = toBase64Url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const body = toBase64Url(JSON.stringify({ ...payload, iat: now, exp: now + expiresInSeconds }));
+  const signingInput = `${header}.${body}`;
+  const sig = toBase64Url(createHmac("sha256", secret).update(signingInput).digest());
+  return `${signingInput}.${sig}`;
+}
+
+function verifyHs256Jwt<T>(token: string, secret: string): T {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Invalid JWT format");
+  const [headerSeg, payloadSeg, sigSeg] = parts;
+  const signingInput = `${headerSeg}.${payloadSeg}`;
+  const expectedSig = createHmac("sha256", secret).update(signingInput).digest();
+  const actualSig = fromBase64Url(sigSeg);
+  if (expectedSig.length !== actualSig.length || !timingSafeEqual(expectedSig, actualSig)) {
+    throw new Error("Invalid JWT signature");
+  }
+  const payload = JSON.parse(fromBase64Url(payloadSeg).toString("utf8")) as T & { exp?: number };
+  if (typeof payload.exp === "number" && payload.exp <= Math.floor(Date.now() / 1000)) {
+    throw new Error("JWT expired");
+  }
+  return payload;
 }
 
 export interface SessionUser {
@@ -62,7 +118,7 @@ export function issueSessionToken(userProfile: {
   const resolvedFirebaseUid = userProfile.uid || userProfile.userId || "";
   const resolvedTokenVersion = userProfile.tokenVersion ?? 0;
 
-  return jwt.sign(
+  return signHs256Jwt(
     {
       sub: resolvedUserId,
       uid: resolvedFirebaseUid,
@@ -74,7 +130,7 @@ export function issueSessionToken(userProfile: {
       tokenVersion: resolvedTokenVersion,
     },
     getJwtSecret(),
-    { expiresIn: "7d" }
+    7 * 24 * 60 * 60
   );
 }
 
@@ -253,7 +309,7 @@ export function getSessionFromRequest(incomingRequest: NextRequest): SessionUser
 
     if (!resolvedSessionToken) return null;
 
-    const decodedTokenPayload = jwt.verify(resolvedSessionToken, getJwtSecret()) as {
+    const decodedTokenPayload = verifyHs256Jwt<{
       sub: string;
       uid?: string;
       email: string;
@@ -262,7 +318,7 @@ export function getSessionFromRequest(incomingRequest: NextRequest): SessionUser
       photoURL?: string | null;
       role: UserRole;
       tokenVersion?: number;
-    };
+    }>(resolvedSessionToken, getJwtSecret());
 
     return {
       userId: decodedTokenPayload.sub,
@@ -359,11 +415,12 @@ export async function isSessionTokenVersionValid(sessionUser: SessionUser): Prom
  */
 export async function getServerSession(): Promise<SessionUser | null> {
   try {
+    await ensureCloudflareEnv();
     const cookieStorage = await cookies();
     const storedSessionToken = cookieStorage.get(COOKIE_NAME)?.value;
     if (!storedSessionToken) return null;
 
-    const verifiedTokenPayload = jwt.verify(storedSessionToken, getJwtSecret()) as {
+    const verifiedTokenPayload = verifyHs256Jwt<{
       sub: string;
       uid?: string;
       email: string;
@@ -372,7 +429,7 @@ export async function getServerSession(): Promise<SessionUser | null> {
       photoURL?: string | null;
       role: UserRole;
       tokenVersion?: number;
-    };
+    }>(storedSessionToken, getJwtSecret());
 
     const sessionUser: SessionUser = {
       userId: verifiedTokenPayload.sub,

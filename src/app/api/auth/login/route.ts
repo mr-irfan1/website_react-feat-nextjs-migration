@@ -4,6 +4,7 @@ import { connectDB } from "@/lib/mongodb";
 import { UserModel, type UserRole } from "@/models";
 import {
   attachSessionCookie,
+  ensureCloudflareEnv,
   isAllowedIITMEmail,
   isAdminRole,
   issueSessionToken,
@@ -12,6 +13,7 @@ import {
 
 export async function POST(req: NextRequest) {
   try {
+    await ensureCloudflareEnv();
     // Validate request origin to protect against cross-site token submission and relays
     const requestOrigin = req.headers.get("origin");
     const requestHost = req.headers.get("host");
