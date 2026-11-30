@@ -6,12 +6,15 @@ import type { UserRole } from "@/models";
 
 export const COOKIE_NAME = "rasor_session_token";
 export const SESSION_COOKIE_NAME = COOKIE_NAME;
-const JWT_SECRET = process.env.JWT_SECRET || "rasor-default-dev-secret-change-in-prod";
 
-if (process.env.NODE_ENV === "production" && !process.env.JWT_SECRET) {
-  throw new Error(
-    "CRITICAL SECURITY CONFIGURATION ERROR: The JWT_SECRET environment variable is missing in production!"
-  );
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (process.env.NODE_ENV === "production" && !secret) {
+    throw new Error(
+      "CRITICAL SECURITY CONFIGURATION ERROR: The JWT_SECRET environment variable is missing in production!"
+    );
+  }
+  return secret || "rasor-default-dev-secret-change-in-prod";
 }
 
 export interface SessionUser {
@@ -70,7 +73,7 @@ export function issueSessionToken(userProfile: {
       role: userProfile.role,
       tokenVersion: resolvedTokenVersion,
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: "7d" }
   );
 }
@@ -100,10 +103,50 @@ export function clearSessionCookie(response: NextResponse): NextResponse {
   return response;
 }
 
+const FIREBASE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+let cachedJwks: { keys: JsonWebKey[]; expiresAt: number } | null = null;
+
+function base64UrlToUint8Array(input: string): Uint8Array {
+  const base64 = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const bytes = base64UrlToUint8Array(segment);
+  const text = new TextDecoder().decode(bytes);
+  return JSON.parse(text) as T;
+}
+
+async function getFirebasePublicKeys(): Promise<JsonWebKey[]> {
+  const now = Date.now();
+  if (cachedJwks && cachedJwks.expiresAt > now) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase JWKS: ${res.status}`);
+  }
+  const cacheControl = res.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+  const maxAgeSeconds = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const data = (await res.json()) as { keys?: JsonWebKey[] };
+  const keys = Array.isArray(data.keys) ? data.keys : [];
+  cachedJwks = { keys, expiresAt: now + maxAgeSeconds * 1000 };
+  return keys;
+}
+
 /**
- * Strictly verify a Firebase ID token cryptographically using Firebase Admin SDK.
+ * Strictly verify a Firebase ID token cryptographically using Web Crypto RS256
+ * against Google's public Firebase JWKS. Works in both Node.js and Cloudflare Workers.
  * Validates Google's signature, project audience, issuer, and expiration.
- * Never falls back to unverified payload decoding.
  */
 export async function verifyFirebaseIdToken(firebaseIdToken: string): Promise<{
   uid: string;
@@ -115,48 +158,64 @@ export async function verifyFirebaseIdToken(firebaseIdToken: string): Promise<{
   if (!firebaseIdToken || typeof firebaseIdToken !== "string") return null;
 
   try {
-    const firebaseAdminModule = await import("firebase-admin");
+    const parts = firebaseIdToken.split(".");
+    if (parts.length !== 3) return null;
 
-    const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_KEY?.trim();
-    const hasServiceAccount = Boolean(
-      rawServiceAccount && rawServiceAccount.startsWith("{")
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
+    const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(encodedHeader);
+    if (header.alg !== "RS256" || !header.kid) return null;
+
+    const jwks = await getFirebasePublicKeys();
+    const matchingJwk = jwks.find((k) => (k as JsonWebKey & { kid?: string }).kid === header.kid);
+    if (!matchingJwk) return null;
+
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      matchingJwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
     );
 
-    if (!firebaseAdminModule.apps.length) {
-      if (hasServiceAccount && rawServiceAccount) {
-        try {
-          const parsedServiceAccount = JSON.parse(rawServiceAccount);
-          firebaseAdminModule.initializeApp({
-            credential: firebaseAdminModule.credential.cert(parsedServiceAccount),
-          });
-        } catch {
-          const firebaseProjectId =
-            process.env.FIREBASE_PROJECT_ID ||
-            process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
-          firebaseAdminModule.initializeApp({ projectId: firebaseProjectId });
-        }
-      } else {
-        const firebaseProjectId =
-          process.env.FIREBASE_PROJECT_ID ||
-          process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
-        firebaseAdminModule.initializeApp({ projectId: firebaseProjectId });
-      }
-    }
+    const signingInput = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+    const signatureBytes = base64UrlToUint8Array(encodedSignature);
+    const isValidSignature = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      cryptoKey,
+      signatureBytes as BufferSource,
+      signingInput
+    );
+    if (!isValidSignature) return null;
 
-    // Cryptographically verify Google's signature, audience (projectId), issuer, and expiration.
-    // Check revocation only when explicit service account credentials exist to avoid ADC quota project errors.
-    const verifiedTokenClaims = await firebaseAdminModule
-      .auth()
-      .verifyIdToken(firebaseIdToken, hasServiceAccount);
+    const claims = decodeBase64UrlJson<{
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      auth_time?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    }>(encodedPayload);
 
-    if (!verifiedTokenClaims.email) {
-      return null;
-    }
+    const projectId =
+      process.env.FIREBASE_PROJECT_ID ||
+      process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
+      "rasor-iitmbs";
+
+    const currentEpochSeconds = Math.floor(Date.now() / 1000);
+    if (!claims.sub || typeof claims.sub !== "string") return null;
+    if (claims.aud !== projectId) return null;
+    if (claims.iss !== `https://securetoken.google.com/${projectId}`) return null;
+    if (!claims.exp || claims.exp <= currentEpochSeconds) return null;
+    if (!claims.iat || claims.iat > currentEpochSeconds + 60) return null;
+    if (!claims.email) return null;
 
     // Verify token authentication freshness to prevent relay attacks with stolen/intercepted tokens
-    if (verifiedTokenClaims.auth_time) {
-      const currentEpochSeconds = Math.floor(Date.now() / 1000);
-      const tokenAuthenticationAgeSeconds = currentEpochSeconds - verifiedTokenClaims.auth_time;
+    if (claims.auth_time) {
+      const tokenAuthenticationAgeSeconds = currentEpochSeconds - claims.auth_time;
       const maximumAllowedAuthenticationAgeSeconds = 300; // 5 minutes
 
       if (tokenAuthenticationAgeSeconds > maximumAllowedAuthenticationAgeSeconds) {
@@ -168,11 +227,11 @@ export async function verifyFirebaseIdToken(firebaseIdToken: string): Promise<{
     }
 
     return {
-      uid: verifiedTokenClaims.uid,
-      email: verifiedTokenClaims.email.trim().toLowerCase(),
-      name: verifiedTokenClaims.name || "IITM Student",
-      picture: verifiedTokenClaims.picture || null,
-      emailVerified: Boolean(verifiedTokenClaims.email_verified),
+      uid: claims.sub,
+      email: claims.email.trim().toLowerCase(),
+      name: claims.name || "IITM Student",
+      picture: claims.picture || null,
+      emailVerified: Boolean(claims.email_verified),
     };
   } catch (verificationError) {
     console.warn(
@@ -194,7 +253,7 @@ export function getSessionFromRequest(incomingRequest: NextRequest): SessionUser
 
     if (!resolvedSessionToken) return null;
 
-    const decodedTokenPayload = jwt.verify(resolvedSessionToken, JWT_SECRET) as {
+    const decodedTokenPayload = jwt.verify(resolvedSessionToken, getJwtSecret()) as {
       sub: string;
       uid?: string;
       email: string;
@@ -304,7 +363,7 @@ export async function getServerSession(): Promise<SessionUser | null> {
     const storedSessionToken = cookieStorage.get(COOKIE_NAME)?.value;
     if (!storedSessionToken) return null;
 
-    const verifiedTokenPayload = jwt.verify(storedSessionToken, JWT_SECRET) as {
+    const verifiedTokenPayload = jwt.verify(storedSessionToken, getJwtSecret()) as {
       sub: string;
       uid?: string;
       email: string;
